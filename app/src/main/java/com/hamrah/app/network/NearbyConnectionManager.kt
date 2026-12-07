@@ -183,9 +183,7 @@ class NearbyConnectionManager(context: Context) {
             return Pair(raw.substring(0, index), raw.substring(index + 1))
         }
         return Pair(raw, raw)
-    }
-
-    private fun loadHistory() {
+    }    private fun loadHistory() {
         scope.launch {
             try {
                 val saved: List<MessageEntity> = dao.getAll()
@@ -361,9 +359,7 @@ class NearbyConnectionManager(context: Context) {
         manualDisconnects.add(key)
         autoKeys.remove(key)
         DebugLog.add("A friend ended the connection on purpose")
-    }
-
-    private val payloadCallback = object : PayloadCallback() {
+    }    private val payloadCallback = object : PayloadCallback() {
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
             if (payload.type != Payload.Type.BYTES) return
             val bytes = payload.asBytes() ?: return
@@ -468,7 +464,7 @@ class NearbyConnectionManager(context: Context) {
             }
 
             if (auto) {
-                DebugLog.add("Auto-accepting ${key.take(6)} (" + (if (trusted) "trusted" else "open mode") + ")")
+                DebugLog.add("Auto-accepting ${key.take(6)}")
                 _status.value = "Connecting to $name..."
                 client.acceptConnection(endpointId, payloadCallback)
                     .addOnFailureListener { e ->
@@ -495,7 +491,182 @@ class NearbyConnectionManager(context: Context) {
         override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
             val deviceName: String = connectingNames.remove(endpointId) ?: "device"
             val deviceKey: String = connectingKeys.remove(endpointId) ?: deviceName
-            _pending.update { list -> list.filter { it.en    fun sendMessage(endpointId: String, text: String) {
+            _pending.update { list -> list.filter { it.endpointId != endpointId } }
+
+            when (result.status.statusCode) {
+                ConnectionsStatusCodes.STATUS_OK -> {
+                    _connected.update { list ->
+                        list.filter { it.endpointId != endpointId } +
+                            ConnectedDevice(endpointId, deviceName, deviceKey)
+                    }
+                    savePeerName(deviceKey, deviceName)
+                    if (endpointId in userAccepted) addTrusted(deviceKey)
+                    manualDisconnects.remove(deviceKey)
+                    autoKeys.remove(deviceKey)
+                    attempts.remove(deviceKey)
+                    _status.value = "Connected to $deviceName"
+                    DebugLog.add("Connected to ${deviceKey.take(6)}")
+                }
+                ConnectionsStatusCodes.STATUS_CONNECTION_REJECTED -> {
+                    _status.value = "Connection with $deviceName was declined"
+                    DebugLog.add("Connection declined by ${deviceKey.take(6)}")
+                }
+                else -> {
+                    if (deviceKey !in autoKeys) {
+                        _status.value = "Could not connect to $deviceName"
+                    }
+                    DebugLog.add("Connection failed (code ${result.status.statusCode})")
+                }
+            }
+            userAccepted.remove(endpointId)
+        }
+
+        override fun onDisconnected(endpointId: String) {
+            val device: ConnectedDevice? =
+                _connected.value.firstOrNull { it.endpointId == endpointId }
+            val name: String = device?.name ?: "device"
+            val key: String = device?.peerKey ?: ""
+            _connected.update { list -> list.filter { it.endpointId != endpointId } }
+            _locations.update { list -> list.filter { l -> l.senderName != name } }
+            _quality.update { map -> map - endpointId }
+            _status.value = "Disconnected from $name"
+            DebugLog.add("Disconnected from ${key.take(6)}")
+
+            if (device != null && _running.value && isTrusted(key) && key !in manualDisconnects) {
+                autoKeys.add(key)
+                attempts[key] = 0
+                _status.value = "Lost connection to $name. Reconnecting..."
+                scheduleReconnect(key, 2000L)
+            }
+        }
+
+        override fun onBandwidthChanged(endpointId: String, bandwidthInfo: BandwidthInfo) {
+            _quality.update { map -> map + (endpointId to bandwidthInfo.quality) }
+            DebugLog.add("Link quality changed to ${bandwidthInfo.quality}")
+        }
+    }    private val discoveryCallback = object : EndpointDiscoveryCallback() {
+        override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
+            val decoded: Pair<String, String> = decodeName(info.endpointName)
+            endpointByKey[decoded.second] = endpointId
+            _discovered.update { list ->
+                list.filter { it.endpointId != endpointId } +
+                    DiscoveredDevice(endpointId, decoded.first)
+            }
+            DebugLog.add("Found a nearby phone (${decoded.second.take(6)})")
+        }
+
+        override fun onEndpointLost(endpointId: String) {
+            _discovered.update { list -> list.filter { it.endpointId != endpointId } }
+            endpointByKey.entries.removeAll { entry -> entry.value == endpointId }
+        }
+    }
+
+    fun start(deviceName: String) {
+        if (_running.value) return
+        localName = deviceName.trim().ifEmpty { "Hamrah user" }
+        _running.value = true
+        _status.value = "Starting..."
+        DebugLog.add("Start pressed")
+
+        val advertisingOptions = AdvertisingOptions.Builder().setStrategy(strategy).build()
+        val discoveryOptions = DiscoveryOptions.Builder().setStrategy(strategy).build()
+
+        client.startAdvertising(
+            advertisedName(),
+            SERVICE_ID,
+            lifecycleCallback,
+            advertisingOptions
+        )
+            .addOnSuccessListener {
+                _status.value = "Visible to nearby phones. Searching..."
+                DebugLog.add("Now visible to nearby phones")
+            }
+            .addOnFailureListener { e ->
+                _running.value = false
+                _status.value = "Could not become visible: ${e.message}"
+                DebugLog.add("Could not become visible: ${e.message}")
+            }
+
+        client.startDiscovery(SERVICE_ID, discoveryCallback, discoveryOptions)
+            .addOnFailureListener { e ->
+                _running.value = false
+                _status.value = "Could not search: ${e.message}"
+                DebugLog.add("Could not search: ${e.message}")
+            }
+    }
+
+    fun stop() {
+        mainHandler.removeCallbacksAndMessages(null)
+        client.stopAdvertising()
+        client.stopDiscovery()
+        client.stopAllEndpoints()
+        _discovered.value = emptyList()
+        _pending.value = emptyList()
+        _connected.value = emptyList()
+        _locations.value = emptyList()
+        _quality.value = emptyMap()
+        outgoing.clear()
+        connectingNames.clear()
+        connectingKeys.clear()
+        userAccepted.clear()
+        manualDisconnects.clear()
+        autoKeys.clear()
+        attempts.clear()
+        reconnectScheduled.clear()
+        endpointByKey.clear()
+        _running.value = false
+        _status.value = "Stopped"
+        DebugLog.add("Stopped")
+    }
+
+    fun requestConnection(endpointId: String) {
+        endpointByKey.entries
+            .firstOrNull { entry -> entry.value == endpointId }
+            ?.key
+            ?.let { key -> manualDisconnects.remove(key) }
+        _status.value = "Sending connection request..."
+        client.requestConnection(advertisedName(), endpointId, lifecycleCallback)
+            .addOnFailureListener { e ->
+                _status.value = "Request failed: ${e.message}"
+                DebugLog.add("Request failed: ${e.message}")
+            }
+    }
+
+    fun accept(endpointId: String) {
+        userAccepted.add(endpointId)
+        client.acceptConnection(endpointId, payloadCallback)
+            .addOnFailureListener { e ->
+                _status.value = "Accept failed: ${e.message}"
+                DebugLog.add("Accept failed: ${e.message}")
+            }
+    }
+
+    fun reject(endpointId: String) {
+        userAccepted.remove(endpointId)
+        client.rejectConnection(endpointId)
+        _pending.update { list -> list.filter { it.endpointId != endpointId } }
+    }
+
+    fun disconnect(endpointId: String) {
+        val device: ConnectedDevice? =
+            _connected.value.firstOrNull { it.endpointId == endpointId }
+        if (device != null && device.peerKey.isNotEmpty()) {
+            manualDisconnects.add(device.peerKey)
+            autoKeys.remove(device.peerKey)
+        }
+        try {
+            val json = JSONObject().put("t", "bye")
+            client.sendPayload(
+                endpointId,
+                Payload.fromBytes(json.toString().toByteArray(Charsets.UTF_8))
+            )
+        } catch (e: Exception) {
+            // The disconnect still happens.
+        }
+        _connected.update { list -> list.filter { it.endpointId != endpointId } }
+        mainHandler.postDelayed({ client.disconnectFromEndpoint(endpointId) }, 400L)
+        DebugLog.add("You disconnected on purpose")
+    }    fun sendMessage(endpointId: String, text: String) {
         val clean = text.trim()
         if (clean.isEmpty() || clean.length > MAX_MESSAGE_LENGTH) return
 
